@@ -84,6 +84,13 @@ pub(super) async fn actor<T: Transport + 'static>(
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
+        // The NCP gave up on the link, or reset by itself, while the port stays open: no read
+        // will ever fail, so this is where it is noticed. Only a new start brings it back.
+        if let Some(e) = ncp.lost() {
+            let reason = e.to_string();
+            let _ = events.send(AdapterEvent::Disconnected { reason }).await;
+            return;
+        }
     }
 }
 

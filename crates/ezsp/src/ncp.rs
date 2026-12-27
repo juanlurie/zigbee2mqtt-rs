@@ -103,6 +103,8 @@ pub struct Ncp<T: Transport> {
     /// abandon, and parks what it got here for the next [`Self::poll`] or
     /// [`Self::command`] to process.
     inbox: Vec<u8>,
+    /// Why the established link is gone, if it is. See [`Self::lost`].
+    lost: Option<ash::AshError>,
 }
 
 impl<T: Transport> Ncp<T> {
@@ -131,6 +133,7 @@ impl<T: Transport> Ncp<T> {
             response: None,
             pending_format: None,
             inbox: Vec::new(),
+            lost: None,
         };
 
         ncp.reset().await?;
@@ -138,6 +141,9 @@ impl<T: Transport> Ncp<T> {
         let negotiated = ncp.negotiate().await?;
         ncp.version = negotiated.protocol_version;
         ncp.stack_version = negotiated.stack_version;
+        // A second RSTACK during the handshake (two resets sent to a slow NCP)
+        // is not a loss: negotiation succeeded after it.
+        ncp.lost = None;
         tracing::info!(
             version = %ncp.version,
             stack_version = format_args!("{:#06x}", ncp.stack_version),
@@ -221,6 +227,19 @@ impl<T: Transport> Ncp<T> {
         self.stack_version
     }
 
+    /// Why the link is gone, although the transport is still open.
+    ///
+    /// The NCP reported an error, reset on its own (forgetting the EZSP
+    /// version and the network it was told to resume), or kept rejecting a
+    /// frame. None of these fails a read: a network coordinator's TCP
+    /// connection stays up and simply goes quiet. Nothing works again until
+    /// the connection is set up from the start, so a caller that waits for
+    /// callbacks has to check this after each [`Self::poll`] and
+    /// [`Self::command`].
+    pub const fn lost(&self) -> Option<&ash::AshError> {
+        self.lost.as_ref()
+    }
+
     /// Callbacks received so far, taken and cleared.
     pub fn take_callbacks(&mut self) -> Vec<Callback> {
         std::mem::take(&mut self.callbacks)
@@ -232,6 +251,7 @@ impl<T: Transport> Ncp<T> {
     ///
     /// [`ash::AshError::ResetFailed`] once the attempts are exhausted.
     pub async fn reset(&mut self) -> Result<(), EzspError> {
+        self.lost = None;
         for _ in 0..ash::state::MAX_RESET_ATTEMPTS {
             self.decoder.reset();
             // Junk from before the reset, like whatever the decoder held.
@@ -285,6 +305,9 @@ impl<T: Transport> Ncp<T> {
         } else {
             HeaderFormat::Extended
         };
+        // Commands go one at a time, so one still outstanding here ended early
+        // (it could not be encoded or sent). It must not block the next.
+        let _ = self.correlator.time_out();
         let sequence = self.correlator.begin(C::ID)?;
         self.pending_format = Some(format);
 
@@ -474,7 +497,22 @@ impl<T: Transport> Ncp<T> {
         for decoded in self.decoder.feed(bytes) {
             match decoded {
                 Decoded::Frame(frame) => {
+                    let was_connected = self.ash.is_connected();
                     let (payload, outbound) = self.ash.on_frame(&frame);
+                    if was_connected && self.lost.is_none() {
+                        self.lost = match frame {
+                            AshFrame::Error {
+                                version,
+                                error_code: code,
+                            } => Some(ash::AshError::NcpError { version, code }),
+                            AshFrame::RstAck {
+                                version,
+                                reset_code: code,
+                            } => Some(ash::AshError::NcpReset { version, code }),
+                            _ if !self.ash.is_connected() => Some(ash::AshError::LinkFailed),
+                            _ => None,
+                        };
+                    }
                     if let Outbound::Send(reply) = outbound {
                         self.write_frame(&reply).await?;
                     }

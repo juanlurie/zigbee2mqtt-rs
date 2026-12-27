@@ -131,3 +131,43 @@ async fn a_closed_port_is_reported_once_and_stops_the_actor() {
         .expect("the actor stopped");
     assert!(after.is_none(), "nothing after the disconnect: {after:?}");
 }
+
+/// The coordinator gives up on the link while its port stays open (a network coordinator's TCP
+/// connection): nothing would ever arrive or be sent again.
+async fn stops_after(frames: Vec<AshFrame>, reason_has: &str) {
+    let mut r = running().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for frame in frames {
+        r.to_ncp.send(encode(&frame).unwrap()).unwrap();
+    }
+    let event = tokio::time::timeout(Duration::from_secs(1), r.events.recv())
+        .await
+        .expect("reported")
+        .expect("open");
+    assert!(
+        matches!(&event, AdapterEvent::Disconnected { reason } if reason.contains(reason_has)),
+        "{event:?}"
+    );
+    let after = tokio::time::timeout(Duration::from_secs(2), r.events.recv())
+        .await
+        .expect("the actor stopped");
+    assert!(after.is_none(), "nothing after the disconnect: {after:?}");
+}
+
+#[tokio::test]
+async fn an_ncp_error_is_a_disconnect() {
+    let error = AshFrame::Error {
+        version: 2,
+        error_code: 0x51,
+    };
+    stops_after(vec![error], "0x51").await;
+}
+
+#[tokio::test]
+async fn an_ncp_that_reset_by_itself_is_a_disconnect() {
+    let rstack = AshFrame::RstAck {
+        version: 2,
+        reset_code: 0x03,
+    };
+    stops_after(vec![rstack], "0x03").await;
+}

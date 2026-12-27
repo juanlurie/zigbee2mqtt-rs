@@ -73,6 +73,10 @@ pub enum AshError {
         code: u8,
     },
 
+    /// The NCP turned the same frame down until its retries ran out.
+    #[error("the NCP kept rejecting a frame, the link is given up")]
+    LinkFailed,
+
     /// The reset handshake did not complete.
     #[error("the NCP did not answer a reset within the allowed attempts")]
     ResetFailed,

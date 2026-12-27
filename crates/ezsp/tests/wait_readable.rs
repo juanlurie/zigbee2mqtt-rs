@@ -11,11 +11,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rsezsp::ash::{AshFrame, encode};
+use rsezsp::ash::{AshError, AshFrame, encode};
 use rsezsp::ezsp::callback::Callback;
 use rsezsp::ezsp::command::GetEui64;
 use rsezsp::transport::{Transport, TransportError};
-use rsezsp::{Eui64, Ncp};
+use rsezsp::{Eui64, EzspError, Ncp};
 use tokio::sync::mpsc;
 
 /// Reads from a channel the test keeps the sending end of; records writes.
@@ -205,4 +205,42 @@ async fn poll_zero_with_nothing_read_returns_empty() {
         .expect("does not wait")
         .expect("polls");
     assert_eq!(callbacks, [] as [Callback; 0]);
+}
+
+#[tokio::test]
+async fn a_link_the_ncp_gave_up_on_is_reported_as_lost() {
+    let mut h = Harness::connected().await;
+    assert_eq!(h.ncp.lost(), None);
+    let error = AshFrame::Error {
+        version: 2,
+        error_code: 0x51,
+    };
+    h.arrive(encode(&error).expect("encodes"));
+    h.ncp.poll(Duration::from_millis(20)).await.expect("polls");
+    let lost = AshError::NcpError {
+        version: 2,
+        code: 0x51,
+    };
+    assert_eq!(h.ncp.lost(), Some(&lost));
+    // Every command says so; the first must not leave the second blocked behind it.
+    for _ in 0..2 {
+        assert_eq!(
+            h.ncp.command(GetEui64).await,
+            Err(EzspError::Ash(AshError::NotConnected))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_frame_rejected_until_the_retries_run_out_loses_the_link() {
+    let mut h = Harness::connected().await;
+    for _ in 0..3 {
+        let nak = AshFrame::Nak {
+            ack_num: 2,
+            not_ready: false,
+        };
+        h.arrive(encode(&nak).expect("encodes"));
+    }
+    assert!(h.ncp.command(GetEui64).await.is_err());
+    assert_eq!(h.ncp.lost(), Some(&AshError::LinkFailed));
 }
